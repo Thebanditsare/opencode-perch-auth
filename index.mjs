@@ -9,8 +9,7 @@
 //                                                                 stream_restart / continuation_seam / done
 //
 // 鉴权是 Supabase access token (Authorization: Bearer)，换票后带 x-perch-turn-ticket。
-// 关键：表面（surface）绑定在会话上，必须用 `perch login` 签发的会话，
-// 桌面端/网页会话无论请求怎么写都会 403 perch_surface_required。
+// 登录、换票和模型调用各自返回结果。具体的 surface 授权规则由 Perch 决定。
 
 import crypto from "node:crypto"
 import fs from "node:fs"
@@ -32,7 +31,6 @@ const USER_AGENT = `perchai-cli/${CLI_VERSION}`
 const LOCALE = "en"
 
 const DEFAULT_SESSION = path.join(os.homedir(), ".perch", "cli-auth-session.json")
-const TICKET_RENEW_MS = 30_000
 const TICKET_FALLBACK_MS = 300_000
 
 // 默认只挂 DeepSeek Flash。
@@ -292,17 +290,15 @@ function oauthMethod(provider, label, appUrl, options) {
 
 // ---------------------------------------------------------------- 单轮票据
 
-function createTicketClient(getAccess, appUrl = APP_URL) {
+function createTicketClient(token) {
   let ticket = null
   let inflight = null
 
-  async function request(body) {
-    const token = getAccess()
-    if (!token) return null
+  async function mint() {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 8000)
     try {
-      const res = await fetch(`${appUrl.replace(/\/+$/, "")}/api/perch-terminal/turn-ticket`, {
+      const res = await fetch(TURN_TICKET, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -310,70 +306,33 @@ function createTicketClient(getAccess, appUrl = APP_URL) {
           "User-Agent": USER_AGENT,
           "x-perch-locale": LOCALE,
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ surface: "cli", profile: "standard" }),
         signal: ctrl.signal,
       })
-      if (!res.ok) return null
-      return await res.json()
+      if (!res.ok) return { status: res.status, text: await res.text().catch(() => "") }
+      const payload = await res.json().catch(() => null)
+      const expiresAt = payload?.expiresAt == null
+        ? Date.now() + TICKET_FALLBACK_MS
+        : Date.parse(payload.expiresAt)
+      const hasTicketFields = [payload?.ticket, payload?.ticketId, payload?.runId].every(
+        (field) => typeof field === "string" && field.trim().length > 0
+      )
+      if (payload?.ok !== true || !hasTicketFields || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+        return { status: 502, text: "Perch 未返回可用的票据", code: "bad_upstream" }
+      }
+      ticket = { token: payload.ticket, expiresAt }
+      return ticket
     } catch {
-      return null
+      return { status: 502, text: "无法连接 Perch 或读取换票响应", code: "upstream_unreachable" }
     } finally {
       clearTimeout(timer)
     }
   }
 
-  function adopt(payload, renewal) {
-    if (!payload?.ok || !payload.ticket || !payload.ticketId || !payload.runId) return null
-    const exp = payload.expiresAt ? Date.parse(payload.expiresAt) : Date.now() + TICKET_FALLBACK_MS
-    ticket = {
-      token: payload.ticket,
-      ticketId: payload.ticketId,
-      runId: payload.runId,
-      expiresAt: Number.isFinite(exp) ? exp : Date.now() + TICKET_FALLBACK_MS,
-      renewal,
-    }
-    return ticket
-  }
-
-  async function mint() {
-    if (inflight) return inflight
-    inflight = (async () => {
-      // 官方 CLI 的换票体；surface 必须声明为 cli
-      const payload = await request({ surface: "cli", profile: "standard" })
-      return adopt(payload, null)
-    })()
-    try {
-      return await inflight
-    } finally {
-      inflight = null
-    }
-  }
-
-  async function renew(t) {
-    if (!t?.renewal) return null
-    const payload = await request({ ...t.renewal, renew: true, ticketId: t.ticketId })
-    return adopt(payload, t.renewal)
-  }
-
-  return {
-    async header() {
-      const t = ticket
-      if (!t) {
-        const fresh = await mint()
-        return fresh ? { "x-perch-turn-ticket": fresh.token } : {}
-      }
-      if (t.expiresAt > Date.now() + TICKET_RENEW_MS) {
-        return { "x-perch-turn-ticket": t.token }
-      }
-      if (t.renewal) {
-        const next = await renew(t)
-        if (next) return { "x-perch-turn-ticket": next.token }
-      }
-      if (t.expiresAt > Date.now()) return { "x-perch-turn-ticket": t.token }
-      ticket = null
-      const fresh = await mint()
-      return fresh ? { "x-perch-turn-ticket": fresh.token } : {}
-    },
+  return function getTicket() {
+    if (ticket && ticket.expiresAt > Date.now()) return ticket
+    inflight ??= mint().finally(() => { inflight = null })
+    return inflight
   }
 }
 
@@ -498,14 +457,25 @@ function usageToOpenAI(u) {
   return usage
 }
 
-function errorResponse(status, text, code) {
-  let message = text
+function errorResponse(status, text, code, stage) {
+  // 票据响应可能含凭据。上游返回非结构化内容时，仅显示状态与阶段。
+  let message = stage === "turn-ticket" && !code ? "" : text
   let errorCode = code || ""
   try {
     const j = JSON.parse(text)
-    if (j && typeof j.error === "string") message = j.error
-    if (j && typeof j.errorCode === "string") errorCode = j.errorCode
+    if (j && typeof j === "object") {
+      const detail = typeof j.error === "string" ? j.error : j.error?.message ?? j.message
+      const upstreamCode = j.errorCode ?? j.error?.code ?? j.code
+      message = typeof detail === "string" ? detail : ""
+      if (typeof upstreamCode === "string") errorCode = upstreamCode
+    }
   } catch {}
+
+  message ||= `Perch answered ${status}`
+  if (stage) message = `[${stage}] ${message}`
+  if (status === 403 && errorCode === "perch_surface_required") {
+    message += " 请使用 Perch 官方入口，或向 Perch 确认第三方集成权限。"
+  }
 
   const headers = { "content-type": "application/json" }
   if (status === 401) headers["X-Magpie-Sign-In"] = "expired"
@@ -513,9 +483,10 @@ function errorResponse(status, text, code) {
   return new Response(
     JSON.stringify({
       error: {
-        message: message || `Perch answered ${status}`,
+        message,
         type: errorCode || "perch_error",
         code: errorCode || String(status),
+        ...(stage ? { stage } : {}),
       },
     }),
     { status, headers },
@@ -783,11 +754,9 @@ export const PerchPlugin = async (_input, options) => {
       },
 
       async loader(getAuth) {
-        const auth = await getAuth()
-        const token = authToken(auth)
-        if (!token) return {}
-
-        const tickets = createTicketClient(() => authToken(auth))
+        let ticketOwner = authToken(await getAuth())
+        if (!ticketOwner) return {}
+        let getTicket = createTicketClient(ticketOwner)
 
         return {
           baseURL: APP_URL,
@@ -810,13 +779,22 @@ export const PerchPlugin = async (_input, options) => {
             const perchBody = buildPerchBody(body, mapped)
             const streaming = body.stream !== false
 
+            // 每次请求固定使用同一份凭据，避免续期或切换账号时混用票据。
+            const token = authToken(await getAuth())
+            if (token !== ticketOwner) {
+              ticketOwner = token
+              getTicket = createTicketClient(token)
+            }
+            if (!token) return errorResponse(401, "缺少 Perch 会话", "sign_in_required")
+            const ticket = await getTicket()
+            if (ticket.status) return errorResponse(ticket.status, ticket.text, ticket.code, "turn-ticket")
             const headers = {
               "Content-Type": "application/json",
-              Authorization: `Bearer ${authToken(auth)}`,
+              Authorization: `Bearer ${token}`,
               "User-Agent": USER_AGENT,
               "x-perch-locale": LOCALE,
               ...(streaming ? { Accept: "text/event-stream" } : {}),
-              ...(await tickets.header()),
+              "x-perch-turn-ticket": ticket.token,
             }
 
             let res
@@ -828,12 +806,12 @@ export const PerchPlugin = async (_input, options) => {
                 signal: init?.signal,
               })
             } catch (err) {
-              return errorResponse(502, JSON.stringify({ error: `连不上 Perch: ${err?.message || err}` }), "upstream_unreachable")
+              return errorResponse(502, JSON.stringify({ error: `连不上 Perch: ${err?.message || err}` }), "upstream_unreachable", "model-call")
             }
 
             if (!res.ok) {
               const text = await res.text().catch(() => "")
-              return errorResponse(res.status, text)
+              return errorResponse(res.status, text, undefined, "model-call")
             }
 
             const ctype = (res.headers.get("content-type") || "").toLowerCase()
@@ -847,7 +825,7 @@ export const PerchPlugin = async (_input, options) => {
             if (streaming) {
               // 请求要流式但上游给了整包，转成单块流
               const payload = await res.json().catch(() => null)
-              if (!payload) return errorResponse(502, JSON.stringify({ error: "Perch 返回了无法解析的响应" }), "bad_upstream")
+              if (!payload) return errorResponse(502, "Perch 返回了无法解析的响应", "bad_upstream", "model-call")
               return new Response(sseStream(payloadToStream(payload), mapped.key), {
                 status: 200,
                 headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
@@ -855,9 +833,9 @@ export const PerchPlugin = async (_input, options) => {
             }
 
             const payload = await res.json().catch(() => null)
-            if (!payload) return errorResponse(502, JSON.stringify({ error: "Perch 返回了无法解析的响应" }), "bad_upstream")
+            if (!payload) return errorResponse(502, "Perch 返回了无法解析的响应", "bad_upstream", "model-call")
             if (payload.ok === false) {
-              return errorResponse(502, JSON.stringify(payload), payload.errorCode || "perch_error")
+              return errorResponse(502, JSON.stringify(payload), payload.errorCode || "perch_error", "model-call")
             }
             return jsonCompletion(payload, mapped.key)
           },
